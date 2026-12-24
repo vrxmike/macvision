@@ -2,7 +2,7 @@
 
 A reusable, local macOS CLI toolkit and Python library wrapping Apple's native on-device **Vision** and **Quartz / CoreImage** frameworks.
 
-Runs 100% locally on the **Apple Neural Engine (ANE)** and GPU — zero API keys, zero cloud billing, zero PyTorch/OpenCV bloat, and tiny memory footprint (ideal for 8 GB Apple Silicon Macs).
+Runs 100% locally using Apple's on-device Vision models (which macOS schedules across the Neural Engine, GPU, and CPU) — zero API keys, zero cloud billing, zero PyTorch/OpenCV dependencies, and a small memory footprint (works well on 8 GB Apple Silicon Macs).
 
 ---
 
@@ -21,7 +21,8 @@ Runs 100% locally on the **Apple Neural Engine (ANE)** and GPU — zero API keys
 
 ## Requirements & Installation
 
-- **OS:** macOS 14+ (Apple Silicon recommended; tested on **Apple M2, 8 GB RAM, macOS 26.7.3**)
+- **OS:** macOS 14+ (Apple Silicon recommended; tested on **Apple M2, 8 GB RAM, macOS 26.7.3**). Some Vision requests need newer macOS releases; `macvision info` shows which are available. If one is missing, `tables` falls back to spatial clustering, and `score` returns `null` for the unavailable metric.
+- **Dependencies:** `pyobjc-framework-Vision`, `pyobjc-framework-Quartz`, `pillow`, `typer`, `rich`
 - **Python:** 3.11 – 3.13 (managed automatically by `uv`)
 - **Tooling:** [`uv`](https://docs.astral.sh/uv/)
 
@@ -42,7 +43,7 @@ macvision info
 ### Local Development Setup
 
 ```bash
-cd macvision
+cd /path/to/macvision   # your clone of this repository
 uv sync --python 3.12 --extra dev
 uv run pytest -v
 ```
@@ -51,10 +52,12 @@ uv run pytest -v
 
 ## Supported Inputs
 
-All commands accept one or more **files** or **directories** (directories are scanned recursively by default; disable with `--no-recursive`).
+All commands accept one or more **files** or **directories** (directories are scanned recursively by default; disable with `--no-recursive`). Results are sorted and de-duplicated by resolved path.
+
+> **Errors:** a non-existent path or an explicitly passed file with an unsupported extension raises an error and aborts the run. Unsupported files found *inside* a directory are silently skipped. If no supported files are found, the command prints a warning to `stderr` and exits with code `1` (`dedup` needs at least 2 images).
 
 - **Images:** `.png`, `.jpg`, `.jpeg`, `.webp`, `.heic`, `.heif`, `.tif`, `.tiff`, `.bmp`, `.gif`
-- **Documents (`ocr` and `tables`):** `.pdf` (multi-page PDFs are rendered in-memory via `Quartz.PDFDocument` — no `poppler` required)
+- **Documents (`ocr` and `tables` only):** `.pdf` (multi-page PDFs are rendered in-memory via `Quartz.PDFDocument` — no `poppler` required)
 
 ---
 
@@ -136,7 +139,7 @@ macvision ocr card.webp --word-boxes --json
 
 ### 3. `macvision tables`
 
-Extract structured tables from images and multi-page PDFs. Uses Apple's `VNRecognizeDocumentsRequest` (`tableRegions`) first, and automatically falls back to spatial row/column bounding-box clustering for borderless or minimalist tables.
+Extract structured tables from images and multi-page PDFs. Uses Apple's `VNRecognizeDocumentsRequest` (`tableRegions`) first. If it is unavailable on your macOS version or finds no tables on a page, `macvision` automatically falls back to OCR plus spatial row/column clustering. Each table's `source` is reported as `vision_document` or `spatial_grid`.
 
 ```bash
 macvision tables <PATHS...> [OPTIONS]
@@ -150,6 +153,8 @@ macvision tables <PATHS...> [OPTIONS]
 | `--pdf-dpi INT` | `200` | Render DPI for PDF pages |
 | `--recursive / --no-recursive` | `true` | Recurse into subdirectories |
 | `-o, --output PATH` | `stdout` | Save extracted tables to a file |
+
+With `--format csv`, tables from all pages/files are concatenated, separated by blank lines. With `--format json`, each record contains `path`, optional `page`, `width`, `height`, `transcript`, and `tables` (`source`, `num_rows`, `num_cols`, `rows`).
 
 **Examples:**
 ```bash
@@ -176,13 +181,15 @@ macvision bg <PATHS...> [OPTIONS]
 **Options:**
 | Flag | Default | Description |
 |---|---|---|
-| `-o, --output PATH` | sibling `<stem>_nobg.png` | Output file path (for single input) or output directory (for batch) |
+| `-o, --output PATH` | sibling `<stem>_nobg.<format>` (`<stem>_mask.<format>` with `--mask-only`) | Output file (single input whose path ends in `.png`/`.webp`) or output directory (otherwise; created if missing) |
 | `--crop` | `false` | Tight-crop output to the foreground subject's bounding box |
 | `--mask-only` | `false` | Export grayscale (`L`) foreground mask instead of an RGBA cutout |
-| `--bg-color HEX` | transparent | Composite the cutout onto a solid RGB background (e.g. `#FFFFFF` or `#F5F5F5`) |
+| `--bg-color HEX` | transparent | Composite the cutout onto a solid RGB background (`#RGB` or `#RRGGBB`, e.g. `#FFFFFF`). Ignored with `--mask-only` |
 | `-f, --format TEXT` | `png` | Output format: `png` or `webp` |
 | `--recursive / --no-recursive` | `true` | Recurse into subdirectories |
-| `--json` | `false` | Emit JSON summary to `stdout` |
+| `--json` | `false` | Emit JSON summary (`input`, `output`, `orig_size`, `output_size`, `mode`) to `stdout` |
+
+WebP output is saved at quality 92. If no foreground subject is detected in a file, the command stops with an error (in a batch, files already processed are kept).
 
 **Examples:**
 ```bash
@@ -200,9 +207,9 @@ macvision bg hero.webp --mask-only -o hero_mask.png
 
 ### 5. `macvision dedup`
 
-Find exact and **perceptual near-duplicate** images (resized, recompressed, minor color/crop differences) using Apple Vision's 768-D feature print embeddings and cosine distance.
+Find exact and **perceptual near-duplicate** images (resized, recompressed, minor color/crop differences) using Apple Vision feature print embeddings (unit-normalized) and cosine distance.
 
-**Non-destructive by default:** never deletes files. In each duplicate cluster, `macvision` automatically marks the highest-resolution (then largest file size) image as `KEEP`.
+**Non-destructive by default:** never deletes files. Images are clustered transitively (if A≈B and B≈C, all three share a group). In each cluster, `macvision` marks the highest-resolution (then largest file size, then earliest path) image as `KEEP`; the rest are listed as duplicates. All pairs are compared, so cost grows quadratically with the number of images.
 
 ```bash
 macvision dedup <PATHS...> [OPTIONS]
@@ -213,8 +220,8 @@ macvision dedup <PATHS...> [OPTIONS]
 |---|---|---|
 | `-t, --threshold FLOAT` | `0.25` | Max cosine distance (`0.0` = identical, `~1.0` = unrelated) |
 | `--recursive / --no-recursive` | `true` | Recurse into subdirectories |
-| `--move-dupes DIR` | — | Safely move duplicates into `DIR` (preserves originals in `KEEP`) |
-| `--json` | `false` | Emit structured JSON report |
+| `--move-dupes DIR` | — | **Moves** (not copies) duplicates into `DIR`, creating it if needed; name collisions get a `_1`, `_2`… suffix. `KEEP` files are untouched. Nothing is ever deleted |
+| `--json` | `false` | Emit structured JSON report (`total_images`, `unique_count`, `duplicate_count`, `threshold`, `groups[].keep`, `groups[].duplicates[]`, plus `moved` when `--move-dupes` is used) |
 
 **Threshold Tuning Guide:**
 - `0.00 – 0.05`: Exact duplicates & re-saved/recompressed copies (zero false positives)
@@ -223,7 +230,7 @@ macvision dedup <PATHS...> [OPTIONS]
 
 **Examples:**
 ```bash
-# Dry-run report on a folder
+# Report only (no files are moved)
 macvision dedup ./catalog/ --threshold 0.05
 
 # Machine-readable JSON report
@@ -247,13 +254,15 @@ macvision score <PATHS...> [OPTIONS]
 | Flag | Default | Description |
 |---|---|---|
 | `-s, --sort TEXT` | `aesthetic` | Sort by: `aesthetic`, `blur`, `exposure`, or `path` |
-| `--asc` | `false` | Sort ascending (default is descending for numeric scores) |
+| `--asc` | `false` | Sort ascending (default is descending for numeric scores; `path` is always ascending). Images with a missing score sort last in descending order |
 | `--min-aesthetic FLOAT` | — | Keep only images with `aesthetic_score >= value` |
 | `--max-blur FLOAT` | — | Keep only images with `blur_score <= value` |
-| `--exclude-utility` | `false` | Filter out utility images (screenshots, receipts, flat text graphics) |
+| `--exclude-utility` | `false` | Filter out images Apple flags as utility (e.g. screenshots, documents) |
 | `-f, --format TEXT` | `table` | Output format: `table` (Rich), `csv`, or `json` |
 | `--recursive / --no-recursive` | `true` | Recurse into subdirectories |
-| `-o, --output PATH` | `stdout` | Write CSV or JSON output to file |
+| `-o, --output PATH` | `stdout` | Write CSV or JSON output to file (ignored for `table` format) |
+
+Output fields: `path`, `width`, `height`, `aesthetic_score`, `is_utility`, `blur_score`, `exposure_score`. A metric is `null` (shown as `-` in the table) if that Vision request is unavailable on your macOS version; images with a `null` value are dropped when filtering on that metric.
 
 **Examples:**
 ```bash
@@ -271,7 +280,7 @@ macvision score ./uploads/ --min-aesthetic 0.25 --exclude-utility --format json
 
 ## Practical Pipelines & Scripting
 
-Every command sends logs/status to `stderr` and clean data to `stdout` when `--json` is enabled, so you can chain `macvision` with `jq` or shell tools:
+Status messages go to `stderr`, while results go to `stdout` (unless `-o/--output` is used), so you can chain `macvision` with `jq` or shell tools when using `--json` (or `--format json`):
 
 ```bash
 # 1. Audit a folder for any remaining watermark text
@@ -319,6 +328,7 @@ print(scores.to_dict())
 ```text
 macvision/
 ├── pyproject.toml
+├── uv.lock
 ├── README.md
 ├── src/macvision/
 │   ├── __init__.py      # Package version
@@ -330,15 +340,17 @@ macvision/
 │   ├── score.py         # Single-pass batched Aesthetics + Blur + Exposure scoring
 │   └── cli.py           # Unified Typer + Rich CLI
 └── tests/
-    └── test_macvision.py # Self-contained synthetic pytest suite
+    └── test_macvision.py # Self-contained synthetic pytest suite (run with `uv run pytest -v`)
 ```
 
-All batch loops wrap Objective-C allocations inside `objc.autorelease_pool()` so `CGImage` and `CVPixelBuffer` memory is reclaimed immediately after each file — keeping RAM flat even on large directories on 8 GB Macs.
+Per-image processing loops wrap Objective-C allocations inside `objc.autorelease_pool()` so `CGImage` and `CVPixelBuffer` memory is reclaimed after each file, keeping RAM usage low on large directories. (`dedup` still keeps one feature-print vector per image in memory.)
 
 ---
 
 ## Troubleshooting
 
 - **`No foreground subject detected in image` (`macvision bg`)**: Apple's foreground mask model expects a distinguishable subject against a background. Pure text graphics or completely flat images may return no instances.
+- **A `tables`/`score` result looks empty or has `-`/`null` values**: your macOS version may lack that Vision request. Run `macvision info` to check.
+- **`Input path does not exist` / `Unsupported file type`**: check the path and extension against [Supported Inputs](#supported-inputs); PDFs are accepted only by `ocr` and `tables`.
 - **`macvision: command not found`**: Ensure `~/.local/bin` is in your `PATH` (or run `uv tool update-shell`).
 - **Upgrading after edits**: Because the global install uses `--editable`, any edits in `src/macvision/` take effect immediately without reinstalling.

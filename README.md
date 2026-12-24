@@ -30,7 +30,7 @@ Runs 100% locally on the **Apple Neural Engine (ANE)** and GPU — zero API keys
 Install `macvision` globally so it can be run from any directory:
 
 ```bash
-uv tool install --python 3.12 --editable /Users/stevenomike7gmail.com/mylabs/macvision
+uv tool install --python 3.12 --editable .
 ```
 
 Verify the installation and check which Apple Vision requests are active on your Mac:
@@ -42,7 +42,7 @@ macvision info
 ### Local Development Setup
 
 ```bash
-cd /Users/stevenomike7gmail.com/mylabs/macvision
+cd macvision
 uv sync --python 3.12 --extra dev
 uv run pytest -v
 ```
@@ -341,4 +341,4 @@ All batch loops wrap Objective-C allocations inside `objc.autorelease_pool()` so
 
 - **`No foreground subject detected in image` (`macvision bg`)**: Apple's foreground mask model expects a distinguishable subject against a background. Pure text graphics or completely flat images may return no instances.
 - **`macvision: command not found`**: Ensure `~/.local/bin` is in your `PATH` (or run `uv tool update-shell`).
-- **Upgrading after edits**: Because the global install uses `--editable`, any edits in `/Users/stevenomike7gmail.com/mylabs/macvision/src/macvision/` take effect immediately without reinstalling.
+- **Upgrading after edits**: Because the global install uses `--editable`, any edits in `src/macvision/` take effect immediately without reinstalling.

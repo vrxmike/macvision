@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "macvision"
+version = "0.1.0"
+description = "Reusable local macOS CLI toolkit wrapping Apple Vision OCR, document table extraction, background removal, perceptual deduplication, and aesthetic/blur/exposure scoring."
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "pyobjc-framework-Vision>=11.0",
+    "pyobjc-framework-Quartz>=11.0",
+    "pillow>=11.0",
+    "typer>=0.15.0",
+    "rich>=13.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+macvision = "macvision.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/macvision"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

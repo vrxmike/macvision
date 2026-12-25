@@ -4,6 +4,8 @@ A reusable, local macOS CLI toolkit and Python library wrapping Apple's native o
 
 Runs 100% locally using Apple's on-device Vision models (which macOS schedules across the Neural Engine, GPU, and CPU) — zero API keys, zero cloud billing, zero PyTorch/OpenCV dependencies, and a small memory footprint (works well on 8 GB Apple Silicon Macs).
 
+> **Full Documentation:** See the [macvision Wiki](https://github.com/vrxmike/macvision/wiki) for complete CLI & Python Library API references, architecture internals, real-world pipelines, testing guides, and troubleshooting.
+
 ---
 
 ## Capabilities

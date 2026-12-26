@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "m2ai"
+version = "0.1.0"
+description = "Zero-download Apple M2 native AI & LLM capabilities exploration lab (macOS 26 FoundationModels, Core ML/ANE, Metal/MPSGraph, Accelerate/AMX, NaturalLanguage, Vision, SoundAnalysis, CreateML, Speech)."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "typer>=0.15.0",
+    "rich>=13.9.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+m2ai = "m2ai.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/m2ai"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

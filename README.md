@@ -356,3 +356,12 @@ Per-image processing loops wrap Objective-C allocations inside `objc.autorelease
 - **`Input path does not exist` / `Unsupported file type`**: check the path and extension against [Supported Inputs](#supported-inputs); PDFs are accepted only by `ocr` and `tables`.
 - **`macvision: command not found`**: Ensure `~/.local/bin` is in your `PATH` (or run `uv tool update-shell`).
 - **Upgrading after edits**: Because the global install uses `--editable`, any edits in `src/macvision/` take effect immediately without reinstalling.
+
+## Companion Lab: `mac-m2-ai-lab/`
+
+This repository also includes [`mac-m2-ai-lab/`](mac-m2-ai-lab/), a standalone `uv`-managed Apple M2 native AI, LLM (`FoundationModels.framework`), compute, and video-editing (`VideoToolbox` / `VTFrameProcessor` / `AVFoundation` / `CoreImage`) probe suite.
+
+```bash
+cd mac-m2-ai-lab
+uv run m2ai run-all --report reports/m2-capabilities.md
+```

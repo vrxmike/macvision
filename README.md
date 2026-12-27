@@ -2,6 +2,8 @@
 
 A reusable, local macOS CLI toolkit and Python library wrapping Apple's native on-device **Vision** and **Quartz / CoreImage** frameworks.
 
+![macvision & mac-m2-ai-lab demo on Apple M2](socials/macvision-demo.gif)
+
 Runs 100% locally using Apple's on-device Vision models (which macOS schedules across the Neural Engine, GPU, and CPU) — zero API keys, zero cloud billing, zero PyTorch/OpenCV dependencies, and a small memory footprint (works well on 8 GB Apple Silicon Macs).
 
 > **Full Documentation:** See the [macvision Wiki](https://github.com/vrxmike/macvision/wiki) for complete CLI & Python Library API references, architecture internals, real-world pipelines, testing guides, and troubleshooting.
@@ -18,6 +20,7 @@ Runs 100% locally using Apple's on-device Vision models (which macOS schedules a
 | `macvision bg` | `VNGenerateForegroundInstanceMaskRequest` + `CoreImage` | Removes backgrounds into transparent PNG/WebP, tight-cropped cutouts, solid-color composites, or raw masks |
 | `macvision dedup` | `VNGenerateImageFeaturePrintRequest` | Perceptual near-duplicate clustering (catches resized/recompressed copies MD5 misses); non-destructive by default |
 | `macvision score` | `VNCalculateImageAestheticsScoresRequest` + `VNImageBlurScoreRequest` + `VNImageExposureScoreRequest` | Single-pass aesthetic quality, utility/screenshot flag, blur, and exposure scoring & filtering |
+| `macvision gif` | `ImageIO` (`CGImageDestination`) + optional `ffmpeg` | Creates animated GIFs from images with `crossfade`, `ken-burns`, `--remove-bg`, and palettegen dithering |
 
 ---
 

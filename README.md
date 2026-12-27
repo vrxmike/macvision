@@ -2,7 +2,7 @@
 
 A reusable, local macOS CLI toolkit and Python library wrapping Apple's native on-device **Vision** and **Quartz / CoreImage** frameworks.
 
-![macvision & mac-m2-ai-lab demo on Apple M2](socials/macvision-demo.gif?v=2)
+![macvision & mac-m2-ai-lab demo on Apple M2](socials/macvision-demo.gif?v=3)
 
 Runs 100% locally using Apple's on-device Vision models (which macOS schedules across the Neural Engine, GPU, and CPU) — zero API keys, zero cloud billing, zero PyTorch/OpenCV dependencies, and a small memory footprint (works well on 8 GB Apple Silicon Macs).
 

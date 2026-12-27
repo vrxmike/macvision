@@ -21,6 +21,7 @@ from rich.table import Table
 from . import __version__
 from .bg import remove_background
 from .dedup import find_duplicate_groups
+from .gif import VALID_ENGINES, VALID_TRANSITIONS, create_gif
 from .io_utils import collect_inputs, load_cgimages, load_image_cgimage
 from .ocr import run_ocr
 from .score import score_image
@@ -482,3 +483,70 @@ def cmd_score(
             s.path,
         )
     stdout_console.print(table)
+
+
+@app.command("gif")
+def cmd_gif(
+    paths: Annotated[list[Path], typer.Argument(help="Image files or directories (sorted order).")],
+    output: Annotated[
+        Optional[Path],
+        typer.Option("--output", "-o", help="Output GIF file path."),
+    ] = None,
+    fps: Annotated[float, typer.Option("--fps", help="Frames per second.")] = 8.0,
+    loop: Annotated[int, typer.Option("--loop", help="Loop count (0 = infinite).")] = 0,
+    width: Annotated[Optional[int], typer.Option("--width", help="Target output width (preserves aspect ratio).")] = None,
+    height: Annotated[Optional[int], typer.Option("--height", help="Target output height (preserves aspect ratio).")] = None,
+    transition: Annotated[
+        str,
+        typer.Option("--transition", "-t", help=f"Transition: {', '.join(VALID_TRANSITIONS)}."),
+    ] = "none",
+    transition_frames: Annotated[
+        int,
+        typer.Option("--transition-frames", help="Interpolated frames for crossfade or zoom steps for ken-burns."),
+    ] = 6,
+    remove_bg: Annotated[
+        bool,
+        typer.Option("--remove-bg", help="Run Vision background removal on each frame (sticker GIFs)."),
+    ] = False,
+    bg_color: Annotated[
+        Optional[str],
+        typer.Option("--bg-color", help="Solid hex background color (e.g. '#FFFFFF')."),
+    ] = None,
+    engine: Annotated[
+        str,
+        typer.Option("--engine", "-e", help=f"GIF encoder engine: {', '.join(VALID_ENGINES)}."),
+    ] = "native",
+    recursive: Annotated[bool, typer.Option("--recursive/--no-recursive")] = True,
+    json_out: Annotated[bool, typer.Option("--json", help="Emit JSON summary to stdout.")] = False,
+) -> None:
+    """Create an animated GIF from images using native macOS ImageIO or ffmpeg palettegen."""
+    files = collect_inputs(paths, recursive=recursive, include_pdfs=False)
+    if not files:
+        stderr_console.print("[yellow]No supported image files found.[/yellow]")
+        raise typer.Exit(code=1)
+
+    out_path = output if output is not None else files[0].with_name(f"{files[0].stem}_animated.gif")
+    with objc.autorelease_pool():
+        res = create_gif(
+            files,
+            out_path,
+            fps=fps,
+            loop=loop,
+            width=width,
+            height=height,
+            transition=transition,
+            transition_frames=transition_frames,
+            remove_bg=remove_bg,
+            bg_color=bg_color,
+            engine=engine,
+        )
+
+    if json_out:
+        typer.echo(json.dumps(res.to_dict(), indent=2))
+        return
+
+    stderr_console.print(
+        f"[green]Saved[/green] {res.output} "
+        f"({res.width}x{res.height}, {res.frame_count} frames @ {res.fps:g} fps, "
+        f"engine={res.engine}, transition={res.transition}, {res.size_bytes} bytes)"
+    )

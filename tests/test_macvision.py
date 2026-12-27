@@ -13,6 +13,7 @@ from typer.testing import CliRunner
 from macvision.bg import remove_background
 from macvision.cli import app
 from macvision.dedup import find_duplicate_groups
+from macvision.gif import create_gif
 from macvision.io_utils import load_cgimages, load_image_cgimage
 from macvision.ocr import run_ocr
 from macvision.score import score_image
@@ -241,3 +242,44 @@ def test_cli_smoke_all_subcommands(tmp_path: Path):
     score_data = json.loads(r.stdout)
     assert len(score_data) == 1
     assert score_data[0]["aesthetic_score"] is not None
+
+    # gif
+    out_gif = tmp_path / "cli_anim.gif"
+    r = runner.invoke(
+        app,
+        ["gif", str(txt_img), str(subj_img), "-o", str(out_gif), "--transition", "crossfade", "--transition-frames", "2", "--fps", "6", "--json"],
+    )
+    assert r.exit_code == 0
+    gif_data = json.loads(r.stdout)
+    assert out_gif.exists()
+    assert gif_data["frame_count"] == 4
+    with Image.open(out_gif) as im:
+        assert im.format == "GIF"
+        assert getattr(im, "n_frames", 1) == 4
+
+
+def test_create_gif_modes(tmp_path: Path):
+    f1 = _make_text_image(tmp_path / "g1.png", ["Frame One"], size=(320, 180))
+    f2 = _make_subject_image(tmp_path / "g2.png")
+
+    # Native ImageIO with ken-burns
+    kb_gif = tmp_path / "ken_burns.gif"
+    res_kb = create_gif([f1], kb_gif, fps=10, width=200, transition="ken-burns", transition_frames=4, bg_color="#FFFFFF")
+    assert res_kb.frame_count == 4
+    assert res_kb.width == 200
+    assert res_kb.size_bytes > 0
+    with Image.open(kb_gif) as im:
+        assert im.format == "GIF"
+        assert getattr(im, "n_frames", 1) == 4
+
+    # Optional ffmpeg palettegen path (if installed)
+    import shutil
+    if shutil.which("ffmpeg"):
+        ff_gif = tmp_path / "ffmpeg_out.gif"
+        res_ff = create_gif([f1, f2], ff_gif, fps=5, transition="crossfade", transition_frames=2, engine="ffmpeg")
+        assert res_ff.engine == "ffmpeg"
+        assert res_ff.frame_count == 4
+        assert ff_gif.exists()
+        with Image.open(ff_gif) as im:
+            assert im.format == "GIF"
+            assert getattr(im, "n_frames", 1) == 4

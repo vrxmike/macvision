@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
 import io
 import math
+import mimetypes
 from pathlib import Path
-from typing import Iterator
+import re
+import tempfile
+from typing import Iterator, Sequence
+import urllib.error
+from urllib.parse import unquote, urlparse
+import urllib.request
 
 import Quartz
 from Foundation import NSData, NSURL
@@ -24,6 +33,158 @@ IMAGE_EXTENSIONS = {
     ".gif",
 }
 PDF_EXTENSIONS = {".pdf"}
+
+CONTENT_TYPE_EXT_MAP = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/tiff": ".tif",
+    "image/bmp": ".bmp",
+    "image/x-ms-bmp": ".bmp",
+    "image/gif": ".gif",
+    "application/pdf": ".pdf",
+}
+
+DEFAULT_USER_AGENT = "macvision/0.1 (+https://github.com/vrxmike/macvision)"
+_DOWNLOAD_CHUNK_SIZE = 65536
+
+
+@dataclass(frozen=True)
+class ResolvedInput:
+    """A resolved CLI/library input pointing to a local file or downloaded temp file."""
+
+    path: Path
+    display: str
+    is_remote: bool
+
+
+def is_url(value: str | Path) -> bool:
+    """Return True if value is an http:// or https:// URL string."""
+    if not isinstance(value, str):
+        return False
+    parsed = urlparse(value)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
+def _infer_url_extension(url: str, content_type: str | None) -> str:
+    """Infer lowercase file extension from a URL path, falling back to Content-Type."""
+    known = IMAGE_EXTENSIONS | PDF_EXTENSIONS
+    path_ext = Path(unquote(urlparse(url).path)).suffix.lower()
+    if path_ext in known:
+        return path_ext
+
+    if content_type:
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        if media_type in CONTENT_TYPE_EXT_MAP:
+            return CONTENT_TYPE_EXT_MAP[media_type]
+        guessed = mimetypes.guess_extension(media_type)
+        if guessed:
+            guessed = guessed.lower()
+            if guessed == ".jpe":
+                return ".jpg"
+            return guessed
+
+    return path_ext
+
+
+def _safe_stem_from_url(url: str) -> str:
+    """Extract a readable, filesystem-safe filename stem from a URL."""
+    raw_name = Path(unquote(urlparse(url).path)).stem or "download"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name).strip("._-")
+    if not safe:
+        safe = "download"
+    return safe[:80]
+
+
+def download_url_to_dir(
+    url: str,
+    dest_dir: Path,
+    *,
+    allowed: set[str],
+    timeout: float = 30.0,
+) -> Path:
+    """Stream an http(s):// URL into dest_dir, validating extension/content type."""
+    req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
+    try:
+        resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"Failed to download URL (HTTP {exc.code} {exc.reason}): {url}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Failed to download URL ({exc.reason}): {url}") from exc
+
+    with resp_ctx as resp:
+        content_type = resp.headers.get("Content-Type") if resp.headers else None
+        ext = _infer_url_extension(url, content_type)
+        if ext not in allowed:
+            raise ValueError(
+                f"Unsupported remote file type '{ext or 'unknown'}' "
+                f"(Content-Type: {content_type or 'unknown'}) for {url}. "
+                f"Supported: {', '.join(sorted(allowed))}"
+            )
+        stem = _safe_stem_from_url(url)
+        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:8]
+        out_path = dest_dir / f"{stem}_{digest}{ext}"
+        with out_path.open("wb") as fh:
+            while True:
+                chunk = resp.read(_DOWNLOAD_CHUNK_SIZE)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        return out_path
+
+
+@contextmanager
+def resolve_inputs(
+    inputs: Sequence[str | Path],
+    *,
+    recursive: bool = True,
+    include_pdfs: bool = False,
+    timeout: float = 30.0,
+) -> Iterator[list[ResolvedInput]]:
+    """Resolve local paths, directories, and http(s):// URLs into local readable files.
+
+    Remote URLs are downloaded to a temporary directory that is automatically removed
+    when the context exits. Duplicate URLs and resolved local paths are deduplicated
+    while preserving order.
+    """
+    allowed = IMAGE_EXTENSIONS | (PDF_EXTENSIONS if include_pdfs else set())
+    has_remote = any(is_url(item) for item in inputs)
+
+    with tempfile.TemporaryDirectory(prefix="macvision_url_") if has_remote else _nullcontext() as tmp:
+        tmp_dir = Path(tmp) if tmp is not None else None
+        resolved: list[ResolvedInput] = []
+        seen_urls: set[str] = set()
+        seen_paths: set[Path] = set()
+
+        for raw in inputs:
+            if is_url(raw):
+                assert isinstance(raw, str)
+                if raw in seen_urls:
+                    continue
+                seen_urls.add(raw)
+                assert tmp_dir is not None
+                dl_path = download_url_to_dir(raw, tmp_dir, allowed=allowed, timeout=timeout)
+                resolved.append(ResolvedInput(path=dl_path, display=raw, is_remote=True))
+            else:
+                local_files = collect_inputs(
+                    [Path(raw)],
+                    recursive=recursive,
+                    include_pdfs=include_pdfs,
+                )
+                for p in local_files:
+                    if p not in seen_paths:
+                        seen_paths.add(p)
+                        resolved.append(ResolvedInput(path=p, display=str(p), is_remote=False))
+
+        yield resolved
+
+
+@contextmanager
+def _nullcontext() -> Iterator[None]:
+    yield None
 
 
 def collect_inputs(

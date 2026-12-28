@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 import io
 import json
@@ -10,7 +11,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated, Iterator, Optional
+from urllib.parse import unquote, urlparse
 
 import objc
 import typer
@@ -22,7 +24,7 @@ from . import __version__
 from .bg import remove_background
 from .dedup import find_duplicate_groups
 from .gif import VALID_ENGINES, VALID_TRANSITIONS, create_gif
-from .io_utils import collect_inputs, load_cgimages, load_image_cgimage
+from .io_utils import ResolvedInput, load_cgimages, load_image_cgimage, resolve_inputs
 from .ocr import run_ocr
 from .score import score_image
 from .tables import extract_tables, table_to_csv, table_to_markdown
@@ -98,9 +100,35 @@ def cmd_info(
     stdout_console.print(table)
 
 
+@contextmanager
+def _open_inputs(
+    paths: list[str],
+    *,
+    recursive: bool,
+    include_pdfs: bool,
+) -> Iterator[list[ResolvedInput]]:
+    """Resolve CLI input strings (local paths, dirs, or URLs) with clean CLI error reporting."""
+    try:
+        with resolve_inputs(paths, recursive=recursive, include_pdfs=include_pdfs) as resolved:
+            yield resolved
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        stderr_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+
+def _display_name(item: ResolvedInput) -> str:
+    """Short human-readable filename for headers/labels."""
+    if item.is_remote:
+        name = Path(unquote(urlparse(item.display).path)).name
+        return name or item.display
+    return item.path.name
+
+
 @app.command("ocr")
 def cmd_ocr(
-    paths: Annotated[list[Path], typer.Argument(help="Image or PDF files/directories.")],
+    paths: Annotated[
+        list[str], typer.Argument(help="Image or PDF files, directories, or http(s):// URLs.")
+    ],
     fast: Annotated[bool, typer.Option("--fast", help="Use fast recognition level.")] = False,
     no_autocorrect: Annotated[
         bool,
@@ -128,35 +156,39 @@ def cmd_ocr(
 ) -> None:
     """Extract text and bounding boxes from images and PDFs using Apple Vision OCR."""
     roi_tuple = _parse_roi(roi)
-    files = collect_inputs(paths, recursive=recursive, include_pdfs=True)
-    if not files:
-        stderr_console.print("[yellow]No supported image or PDF files found.[/yellow]")
-        raise typer.Exit(code=1)
-
     records: list[dict] = []
     text_blocks: list[str] = []
 
-    for fpath in files:
-        for page_num, cg, size in load_cgimages(fpath, pdf_dpi=pdf_dpi):
-            with objc.autorelease_pool():
-                res = run_ocr(
-                    cg,
-                    size,
-                    fast=fast,
-                    language_correction=not no_autocorrect,
-                    custom_words=custom_word,
-                    languages=lang,
-                    roi=roi_tuple,
-                    word_boxes=word_boxes,
-                )
-            rec = {"path": str(fpath), **({"page": page_num} if page_num is not None else {}), **res.to_dict()}
-            records.append(rec)
+    with _open_inputs(paths, recursive=recursive, include_pdfs=True) as inputs:
+        if not inputs:
+            stderr_console.print("[yellow]No supported image or PDF files found.[/yellow]")
+            raise typer.Exit(code=1)
 
-            header = f"=== {fpath}" + (f" [page {page_num}]" if page_num is not None else "") + " ==="
-            if len(files) > 1 or page_num is not None:
-                text_blocks.append(f"{header}\n{res.text}")
-            else:
-                text_blocks.append(res.text)
+        for item in inputs:
+            for page_num, cg, size in load_cgimages(item.path, pdf_dpi=pdf_dpi):
+                with objc.autorelease_pool():
+                    res = run_ocr(
+                        cg,
+                        size,
+                        fast=fast,
+                        language_correction=not no_autocorrect,
+                        custom_words=custom_word,
+                        languages=lang,
+                        roi=roi_tuple,
+                        word_boxes=word_boxes,
+                    )
+                rec = {
+                    "path": item.display,
+                    **({"page": page_num} if page_num is not None else {}),
+                    **res.to_dict(),
+                }
+                records.append(rec)
+
+                header = f"=== {item.display}" + (f" [page {page_num}]" if page_num is not None else "") + " ==="
+                if len(inputs) > 1 or page_num is not None:
+                    text_blocks.append(f"{header}\n{res.text}")
+                else:
+                    text_blocks.append(res.text)
 
     rendered = json.dumps(records, indent=2) if json_out else "\n\n".join(text_blocks)
     if output:
@@ -169,7 +201,9 @@ def cmd_ocr(
 
 @app.command("tables")
 def cmd_tables(
-    paths: Annotated[list[Path], typer.Argument(help="Image or PDF files/directories.")],
+    paths: Annotated[
+        list[str], typer.Argument(help="Image or PDF files, directories, or http(s):// URLs.")
+    ],
     fmt: Annotated[
         str,
         typer.Option("--format", "-f", help="Output format: md, csv, or json."),
@@ -186,37 +220,37 @@ def cmd_tables(
     if fmt_l not in ("md", "csv", "json"):
         raise typer.BadParameter("Format must be one of: md, csv, json")
 
-    files = collect_inputs(paths, recursive=recursive, include_pdfs=True)
-    if not files:
-        stderr_console.print("[yellow]No supported image or PDF files found.[/yellow]")
-        raise typer.Exit(code=1)
-
     records: list[dict] = []
     chunks: list[str] = []
 
-    for fpath in files:
-        for page_num, cg, size in load_cgimages(fpath, pdf_dpi=pdf_dpi):
-            with objc.autorelease_pool():
-                res = extract_tables(cg, size, language_correction=autocorrect)
-            rec = {
-                "path": str(fpath),
-                **({"page": page_num} if page_num is not None else {}),
-                **res.to_dict(),
-            }
-            records.append(rec)
+    with _open_inputs(paths, recursive=recursive, include_pdfs=True) as inputs:
+        if not inputs:
+            stderr_console.print("[yellow]No supported image or PDF files found.[/yellow]")
+            raise typer.Exit(code=1)
 
-            label = f"{fpath.name}" + (f" (page {page_num})" if page_num is not None else "")
-            if fmt_l == "md":
-                if not res.tables:
-                    chunks.append(f"<!-- No tables detected in {label} -->")
-                else:
-                    for idx, tbl in enumerate(res.tables, start=1):
-                        chunks.append(
-                            f"### {label} — Table {idx} ({tbl.source})\n\n{table_to_markdown(tbl)}"
-                        )
-            elif fmt_l == "csv":
-                for tbl in res.tables:
-                    chunks.append(table_to_csv(tbl).rstrip("\n"))
+        for item in inputs:
+            for page_num, cg, size in load_cgimages(item.path, pdf_dpi=pdf_dpi):
+                with objc.autorelease_pool():
+                    res = extract_tables(cg, size, language_correction=autocorrect)
+                rec = {
+                    "path": item.display,
+                    **({"page": page_num} if page_num is not None else {}),
+                    **res.to_dict(),
+                }
+                records.append(rec)
+
+                label = _display_name(item) + (f" (page {page_num})" if page_num is not None else "")
+                if fmt_l == "md":
+                    if not res.tables:
+                        chunks.append(f"<!-- No tables detected in {label} -->")
+                    else:
+                        for idx, tbl in enumerate(res.tables, start=1):
+                            chunks.append(
+                                f"### {label} — Table {idx} ({tbl.source})\n\n{table_to_markdown(tbl)}"
+                            )
+                elif fmt_l == "csv":
+                    for tbl in res.tables:
+                        chunks.append(table_to_csv(tbl).rstrip("\n"))
 
     if fmt_l == "json":
         rendered = json.dumps(records, indent=2)
@@ -233,7 +267,9 @@ def cmd_tables(
 
 @app.command("bg")
 def cmd_bg(
-    paths: Annotated[list[Path], typer.Argument(help="Image files or directories.")],
+    paths: Annotated[
+        list[str], typer.Argument(help="Image files, directories, or http(s):// URLs.")
+    ],
     output: Annotated[
         Optional[Path],
         typer.Option("--output", "-o", help="Output file (single input) or output directory (batch)."),
@@ -255,52 +291,54 @@ def cmd_bg(
     if fmt_l not in ("png", "webp"):
         raise typer.BadParameter("Format must be 'png' or 'webp'.")
 
-    files = collect_inputs(paths, recursive=recursive, include_pdfs=False)
-    if not files:
-        stderr_console.print("[yellow]No supported image files found.[/yellow]")
-        raise typer.Exit(code=1)
-
-    single_file_target = (
-        output is not None and len(files) == 1 and output.suffix.lower() in (".png", ".webp")
-    )
-    if output is not None and not single_file_target:
-        output.mkdir(parents=True, exist_ok=True)
-
     results: list[dict] = []
-    for fpath in files:
-        suffix = "_mask" if mask_only else "_nobg"
-        if single_file_target and output is not None:
-            out_path = output
-        elif output is not None:
-            out_path = output / f"{fpath.stem}{suffix}.{fmt_l}"
-        else:
-            out_path = fpath.with_name(f"{fpath.stem}{suffix}.{fmt_l}")
+    with _open_inputs(paths, recursive=recursive, include_pdfs=False) as inputs:
+        if not inputs:
+            stderr_console.print("[yellow]No supported image files found.[/yellow]")
+            raise typer.Exit(code=1)
 
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with objc.autorelease_pool():
-            cg, orig_size = load_image_cgimage(fpath)
-            out_img = remove_background(
-                cg,
-                crop=crop,
-                mask_only=mask_only,
-                bg_color=bg_color,
-            )
-            save_kwargs = {"quality": 92, "method": 6} if fmt_l == "webp" else {}
-            out_img.save(out_path, **save_kwargs)
-
-        results.append(
-            {
-                "input": str(fpath),
-                "output": str(out_path),
-                "orig_size": list(orig_size),
-                "output_size": list(out_img.size),
-                "mode": out_img.mode,
-            }
+        single_file_target = (
+            output is not None and len(inputs) == 1 and output.suffix.lower() in (".png", ".webp")
         )
-        if not json_out:
-            stderr_console.print(
-                f"[green]Saved[/green] {out_path} ({out_img.size[0]}x{out_img.size[1]}, {out_img.mode})"
+        if output is not None and not single_file_target:
+            output.mkdir(parents=True, exist_ok=True)
+
+        for item in inputs:
+            suffix = "_mask" if mask_only else "_nobg"
+            if single_file_target and output is not None:
+                out_path = output
+            elif output is not None:
+                out_path = output / f"{item.path.stem}{suffix}.{fmt_l}"
+            elif item.is_remote:
+                out_path = Path.cwd() / f"{item.path.stem}{suffix}.{fmt_l}"
+            else:
+                out_path = item.path.with_name(f"{item.path.stem}{suffix}.{fmt_l}")
+
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with objc.autorelease_pool():
+                cg, orig_size = load_image_cgimage(item.path)
+                out_img = remove_background(
+                    cg,
+                    crop=crop,
+                    mask_only=mask_only,
+                    bg_color=bg_color,
+                )
+                save_kwargs = {"quality": 92, "method": 6} if fmt_l == "webp" else {}
+                out_img.save(out_path, **save_kwargs)
+
+            results.append(
+                {
+                    "input": item.display,
+                    "output": str(out_path),
+                    "orig_size": list(orig_size),
+                    "output_size": list(out_img.size),
+                    "mode": out_img.mode,
+                }
             )
+            if not json_out:
+                stderr_console.print(
+                    f"[green]Saved[/green] {out_path} ({out_img.size[0]}x{out_img.size[1]}, {out_img.mode})"
+                )
 
     if json_out:
         typer.echo(json.dumps(results, indent=2))
@@ -308,7 +346,9 @@ def cmd_bg(
 
 @app.command("dedup")
 def cmd_dedup(
-    paths: Annotated[list[Path], typer.Argument(help="Image files or directories.")],
+    paths: Annotated[
+        list[str], typer.Argument(help="Image files, directories, or http(s):// URLs.")
+    ],
     threshold: Annotated[
         float,
         typer.Option("--threshold", "-t", help="Max cosine perceptual distance (0.0=identical, default 0.25)."),
@@ -321,29 +361,35 @@ def cmd_dedup(
     json_out: Annotated[bool, typer.Option("--json", help="Emit structured JSON report.")] = False,
 ) -> None:
     """Find perceptual near-duplicate images using Apple Vision feature prints."""
-    files = collect_inputs(paths, recursive=recursive, include_pdfs=False)
-    if len(files) < 2:
-        stderr_console.print("[yellow]Need at least 2 images to check for duplicates.[/yellow]")
-        raise typer.Exit(code=1)
+    with _open_inputs(paths, recursive=recursive, include_pdfs=False) as inputs:
+        if len(inputs) < 2:
+            stderr_console.print("[yellow]Need at least 2 images to check for duplicates.[/yellow]")
+            raise typer.Exit(code=1)
 
-    report = find_duplicate_groups(files, threshold=threshold)
+        display_map = {str(item.path): item.display for item in inputs}
+        files = [item.path for item in inputs]
+        report = find_duplicate_groups(files, threshold=threshold)
 
-    moved: list[dict] = []
-    if move_dupes is not None and report.groups:
-        move_dupes.mkdir(parents=True, exist_ok=True)
-        for group in report.groups:
-            for dupe in group.duplicates:
-                src = Path(dupe.path)
-                dst = move_dupes / src.name
-                counter = 1
-                while dst.exists():
-                    dst = move_dupes / f"{src.stem}_{counter}{src.suffix}"
-                    counter += 1
-                shutil.move(str(src), str(dst))
-                moved.append({"from": str(src), "to": str(dst)})
+        moved: list[dict] = []
+        if move_dupes is not None and report.groups:
+            move_dupes.mkdir(parents=True, exist_ok=True)
+            for group in report.groups:
+                for dupe in group.duplicates:
+                    src = Path(dupe.path)
+                    dst = move_dupes / src.name
+                    counter = 1
+                    while dst.exists():
+                        dst = move_dupes / f"{src.stem}_{counter}{src.suffix}"
+                        counter += 1
+                    shutil.move(str(src), str(dst))
+                    moved.append({"from": display_map.get(str(src), str(src)), "to": str(dst)})
 
     if json_out:
         payload = report.to_dict()
+        for grp in payload["groups"]:
+            grp["keep"]["path"] = display_map.get(grp["keep"]["path"], grp["keep"]["path"])
+            for dupe in grp["duplicates"]:
+                dupe["path"] = display_map.get(dupe["path"], dupe["path"])
         if moved:
             payload["moved"] = moved
         typer.echo(json.dumps(payload, indent=2))
@@ -367,7 +413,7 @@ def cmd_dedup(
                 "[green]KEEP[/green]",
                 "0.0000",
                 f"{grp.keep.width}x{grp.keep.height}",
-                grp.keep.path,
+                display_map.get(grp.keep.path, grp.keep.path),
             )
             for d in grp.duplicates:
                 table.add_row(
@@ -375,7 +421,7 @@ def cmd_dedup(
                     "[yellow]DUPE[/yellow]",
                     f"{d.distance:.4f}",
                     f"{d.width}x{d.height}",
-                    d.path,
+                    display_map.get(d.path, d.path),
                 )
         stdout_console.print(table)
     if moved:
@@ -384,7 +430,9 @@ def cmd_dedup(
 
 @app.command("score")
 def cmd_score(
-    paths: Annotated[list[Path], typer.Argument(help="Image files or directories.")],
+    paths: Annotated[
+        list[str], typer.Argument(help="Image files, directories, or http(s):// URLs.")
+    ],
     sort_by: Annotated[
         str,
         typer.Option("--sort", "-s", help="Sort by: aesthetic, blur, exposure, or path."),
@@ -417,16 +465,16 @@ def cmd_score(
     if sort_by not in sort_key_map:
         raise typer.BadParameter("Sort key must be one of: aesthetic, blur, exposure, path")
 
-    files = collect_inputs(paths, recursive=recursive, include_pdfs=False)
-    if not files:
-        stderr_console.print("[yellow]No supported image files found.[/yellow]")
-        raise typer.Exit(code=1)
-
     scores = []
-    for fpath in files:
-        with objc.autorelease_pool():
-            cg, size = load_image_cgimage(fpath)
-            scores.append(score_image(cg, str(fpath), size))
+    with _open_inputs(paths, recursive=recursive, include_pdfs=False) as inputs:
+        if not inputs:
+            stderr_console.print("[yellow]No supported image files found.[/yellow]")
+            raise typer.Exit(code=1)
+
+        for item in inputs:
+            with objc.autorelease_pool():
+                cg, size = load_image_cgimage(item.path)
+                scores.append(score_image(cg, item.display, size))
 
     if min_aesthetic is not None:
         scores = [s for s in scores if s.aesthetic_score is not None and s.aesthetic_score >= min_aesthetic]
@@ -487,7 +535,10 @@ def cmd_score(
 
 @app.command("gif")
 def cmd_gif(
-    paths: Annotated[list[Path], typer.Argument(help="Image files or directories (sorted order).")],
+    paths: Annotated[
+        list[str],
+        typer.Argument(help="Image files, directories, or http(s):// URLs (sorted order)."),
+    ],
     output: Annotated[
         Optional[Path],
         typer.Option("--output", "-o", help="Output GIF file path."),
@@ -520,26 +571,33 @@ def cmd_gif(
     json_out: Annotated[bool, typer.Option("--json", help="Emit JSON summary to stdout.")] = False,
 ) -> None:
     """Create an animated GIF from images using native macOS ImageIO or ffmpeg palettegen."""
-    files = collect_inputs(paths, recursive=recursive, include_pdfs=False)
-    if not files:
-        stderr_console.print("[yellow]No supported image files found.[/yellow]")
-        raise typer.Exit(code=1)
+    with _open_inputs(paths, recursive=recursive, include_pdfs=False) as inputs:
+        if not inputs:
+            stderr_console.print("[yellow]No supported image files found.[/yellow]")
+            raise typer.Exit(code=1)
 
-    out_path = output if output is not None else files[0].with_name(f"{files[0].stem}_animated.gif")
-    with objc.autorelease_pool():
-        res = create_gif(
-            files,
-            out_path,
-            fps=fps,
-            loop=loop,
-            width=width,
-            height=height,
-            transition=transition,
-            transition_frames=transition_frames,
-            remove_bg=remove_bg,
-            bg_color=bg_color,
-            engine=engine,
-        )
+        files = [item.path for item in inputs]
+        if output is not None:
+            out_path = output
+        elif inputs[0].is_remote:
+            out_path = Path.cwd() / f"{inputs[0].path.stem}_animated.gif"
+        else:
+            out_path = files[0].with_name(f"{files[0].stem}_animated.gif")
+
+        with objc.autorelease_pool():
+            res = create_gif(
+                files,
+                out_path,
+                fps=fps,
+                loop=loop,
+                width=width,
+                height=height,
+                transition=transition,
+                transition_frames=transition_frames,
+                remove_bg=remove_bg,
+                bg_color=bg_color,
+                engine=engine,
+            )
 
     if json_out:
         typer.echo(json.dumps(res.to_dict(), indent=2))

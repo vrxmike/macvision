@@ -59,9 +59,11 @@ uv run pytest -v
 
 ## Supported Inputs
 
-All commands accept one or more **files** or **directories** (directories are scanned recursively by default; disable with `--no-recursive`). Results are sorted and de-duplicated by resolved path.
+All commands accept one or more **files**, **directories**, or **`http://` / `https://` URLs** (directories are scanned recursively by default; disable with `--no-recursive`). Results are sorted (within each directory) and de-duplicated by resolved path/URL.
 
-> **Errors:** a non-existent path or an explicitly passed file with an unsupported extension raises an error and aborts the run. Unsupported files found *inside* a directory are silently skipped. If no supported files are found, the command prints a warning to `stderr` and exits with code `1` (`dedup` needs at least 2 images).
+Remote URLs are streamed to a temporary directory that is automatically deleted when the command finishes. File extensions are inferred from the URL path first, then from the HTTP `Content-Type` header if needed. For `bg` and `gif`, when `-o/--output` is omitted on a URL input, the output is written to the current working directory so it persists after cleanup.
+
+> **Errors:** a non-existent path, failed download, or an explicitly passed file/URL with an unsupported extension or `Content-Type` reports an error and exits with code `1`. Unsupported files found *inside* a directory are silently skipped. If no supported files are found, the command prints a warning to `stderr` and exits with code `1` (`dedup` needs at least 2 images).
 
 - **Images:** `.png`, `.jpg`, `.jpeg`, `.webp`, `.heic`, `.heif`, `.tif`, `.tiff`, `.bmp`, `.gif`
 - **Documents (`ocr` and `tables` only):** `.pdf` (multi-page PDFs are rendered in-memory via `Quartz.PDFDocument` — no `poppler` required)
@@ -107,6 +109,9 @@ macvision ocr <PATHS...> [OPTIONS]
 ```bash
 # Quick plain-text OCR on a single image
 macvision ocr screenshot.png
+
+# OCR directly from an http(s):// URL (downloaded to a temp file and cleaned up automatically)
+macvision ocr "https://example.com/article.webp" --no-autocorrect
 
 # Accurate OCR on a scanned PDF without autocorrecting URLs/SKUs
 macvision ocr invoice.pdf --no-autocorrect --custom-word SS304 --json -o invoice.json

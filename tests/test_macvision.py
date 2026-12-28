@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import threading
+from urllib.parse import urlparse
 
+import pytest
 import Quartz
 from Foundation import NSURL
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -14,7 +18,7 @@ from macvision.bg import remove_background
 from macvision.cli import app
 from macvision.dedup import find_duplicate_groups
 from macvision.gif import create_gif
-from macvision.io_utils import load_cgimages, load_image_cgimage
+from macvision.io_utils import is_url, load_cgimages, load_image_cgimage, resolve_inputs
 from macvision.ocr import run_ocr
 from macvision.score import score_image
 from macvision.tables import extract_tables, table_to_csv, table_to_markdown
@@ -283,3 +287,135 @@ def test_create_gif_modes(tmp_path: Path):
         with Image.open(ff_gif) as im:
             assert im.format == "GIF"
             assert getattr(im, "n_frames", 1) == 4
+
+
+def _start_test_http_server(routes: dict[str, tuple[int, str, bytes]]):
+    """Start an offline ThreadingHTTPServer on 127.0.0.1:0 serving synthetic routes."""
+    hit_counts: dict[str, int] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            req_path = urlparse(self.path).path
+            hit_counts[req_path] = hit_counts.get(req_path, 0) + 1
+            if req_path not in routes:
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"not found")
+                return
+            status, content_type, body = routes[req_path]
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}", hit_counts
+
+
+def test_url_helpers_and_resolve_inputs_cleanup(tmp_path: Path):
+    assert is_url("https://example.com/a.webp") is True
+    assert is_url("http://127.0.0.1:8000/img.png?v=1") is True
+    assert is_url("ftp://example.com/a.png") is False
+    assert is_url("/tmp/local.png") is False
+    assert is_url(Path("/tmp/local.png")) is False
+
+    img_path = _make_text_image(tmp_path / "srv.png", ["Remote Test"])
+    img_bytes = img_path.read_bytes()
+
+    server, base_url, hits = _start_test_http_server(
+        {
+            "/article.png": (200, "image/png", img_bytes),
+            "/download": (200, "image/png; charset=binary", img_bytes),
+            "/page": (200, "text/html", b"<html>nope</html>"),
+        }
+    )
+    try:
+        # Extension + query string + dedup + cleanup
+        url_ext = f"{base_url}/article.png?v=1"
+        temp_paths: list[Path] = []
+        with resolve_inputs([url_ext, url_ext], include_pdfs=True) as resolved:
+            assert len(resolved) == 1
+            item = resolved[0]
+            assert item.is_remote is True
+            assert item.display == url_ext
+            assert item.path.exists()
+            assert item.path.suffix == ".png"
+            temp_paths.append(item.path)
+        assert hits["/article.png"] == 1
+        assert not temp_paths[0].exists()
+
+        # Extensionless URL inferred via Content-Type
+        url_ct = f"{base_url}/download"
+        with resolve_inputs([url_ct], include_pdfs=False) as resolved:
+            assert len(resolved) == 1
+            assert resolved[0].path.suffix == ".png"
+
+        # Unsupported Content-Type rejected
+        with pytest.raises(ValueError, match="Unsupported remote file type"):
+            with resolve_inputs([f"{base_url}/page"], include_pdfs=False):
+                pass
+
+        # HTTP 404 reported cleanly
+        with pytest.raises(RuntimeError, match="HTTP 404"):
+            with resolve_inputs([f"{base_url}/missing.png"], include_pdfs=False):
+                pass
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_cli_url_inputs_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    txt_img = _make_text_image(tmp_path / "remote_txt.png", ["Hello Remote"])
+    subj_img = _make_subject_image(tmp_path / "remote_subj.png")
+
+    server, base_url, _ = _start_test_http_server(
+        {
+            "/txt.png": (200, "image/png", txt_img.read_bytes()),
+            "/subj.png": (200, "image/png", subj_img.read_bytes()),
+        }
+    )
+    try:
+        txt_url = f"{base_url}/txt.png"
+        subj_url = f"{base_url}/subj.png"
+
+        # ocr
+        r = runner.invoke(app, ["ocr", txt_url, "--json"])
+        assert r.exit_code == 0, r.stderr
+        ocr_data = json.loads(r.stdout)
+        assert ocr_data[0]["path"] == txt_url
+        assert "Hello" in ocr_data[0]["text"]
+
+        # score
+        r = runner.invoke(app, ["score", subj_url, "--format", "json"])
+        assert r.exit_code == 0, r.stderr
+        score_data = json.loads(r.stdout)
+        assert score_data[0]["path"] == subj_url
+        assert score_data[0]["aesthetic_score"] is not None
+
+        # bg without -o writes to cwd and persists after temp cleanup
+        out_dir = tmp_path / "cwd_out"
+        out_dir.mkdir()
+        monkeypatch.chdir(out_dir)
+        r = runner.invoke(app, ["bg", subj_url, "--json"])
+        assert r.exit_code == 0, r.stderr
+        bg_data = json.loads(r.stdout)
+        assert bg_data[0]["input"] == subj_url
+        saved_path = Path(bg_data[0]["output"])
+        assert saved_path.parent == out_dir
+        assert saved_path.exists()
+
+        # missing URL exits with code 1 cleanly (no traceback)
+        r = runner.invoke(app, ["ocr", f"{base_url}/does-not-exist.webp"])
+        assert r.exit_code == 1
+        assert "HTTP 404" in r.stderr
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -21,6 +21,7 @@ from macvision.gif import create_gif
 from macvision.io_utils import is_url, load_cgimages, load_image_cgimage, resolve_inputs
 from macvision.ocr import run_ocr
 from macvision.score import score_image
+from macvision.screens import rectify_quad, sample_screen_palette
 from macvision.tables import extract_tables, table_to_csv, table_to_markdown
 
 runner = CliRunner()
@@ -419,3 +420,76 @@ def test_cli_url_inputs_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_screens_rectify_and_palette(tmp_path: Path):
+    src = tmp_path / "mockup.png"
+    img = Image.new("RGB", (600, 400), (8, 12, 14))
+    draw = ImageDraw.Draw(img)
+    quad = [(120, 80), (460, 100), (440, 320), (100, 290)]
+    draw.polygon(quad, fill=(18, 24, 30), outline=(45, 55, 65))
+    draw.rectangle([160, 150, 210, 240], fill=(16, 185, 129))
+    draw.rectangle([240, 170, 290, 250], fill=(239, 68, 68))
+    img.save(src)
+
+    cg, size = load_image_cgimage(src)
+    rect = rectify_quad(cg, size, (quad[0], quad[1], quad[2], quad[3]), out_size=(320, 200))
+    assert rect.size == (320, 200)
+    assert rect.mode == "RGB"
+
+    pal = sample_screen_palette(rect)
+    assert pal["screenBg"].startswith("#")
+    assert pal["bull"].startswith("#")
+    assert pal["bear"].startswith("#")
+
+    # Universal CLI with arbitrary named quads + auto-inferred output size
+    overlay = tmp_path / "overlay.png"
+    r = runner.invoke(
+        app,
+        [
+            "screens",
+            str(src),
+            "--quad",
+            "tablet=120,80,460,100,440,320,100,290",
+            "--quad",
+            "badge=20,20,100,20,100,80,20,80",
+            "--size",
+            "badge=160x120",
+            "--debug-overlay",
+            str(overlay),
+        ],
+    )
+    assert r.exit_code == 0, r.stderr
+    data = json.loads(r.stdout)
+    assert set(data["screens"].keys()) == {"tablet", "badge"}
+    assert data["screens"]["badge"]["logicalSize"] == {"width": 160, "height": 120}
+    assert data["screens"]["tablet"]["logicalSize"]["width"] > 500
+    assert overlay.exists()
+
+
+def test_bg_preserve_glow_and_edge_feather(tmp_path: Path):
+    p = _make_subject_image(tmp_path / "glow_subject.png")
+    cg, _ = load_image_cgimage(p)
+    out = remove_background(
+        cg,
+        preserve_glow=True,
+        glow_low=20.0,
+        glow_high=80.0,
+        edge_feather=24,
+    )
+    assert out.mode == "RGBA"
+    w, h = out.size
+    px = out.load()
+    # Outer 1px borders must be strictly alpha == 0
+    assert max(px[x, 0][3] for x in range(w)) == 0
+    assert max(px[x, h - 1][3] for x in range(w)) == 0
+    assert max(px[0, y][3] for y in range(h)) == 0
+    assert max(px[w - 1, y][3] for y in range(h)) == 0
+    # Center subject remains opaque
+    assert px[w // 2, h // 2][3] == 255
+
+    # Invalid bounds raise ValueError cleanly
+    with pytest.raises(ValueError, match="glow_low"):
+        remove_background(cg, preserve_glow=True, glow_low=90.0, glow_high=40.0)
+    with pytest.raises(ValueError, match="edge_feather"):
+        remove_background(cg, edge_feather=-4)

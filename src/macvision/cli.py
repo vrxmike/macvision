@@ -27,6 +27,7 @@ from .gif import VALID_ENGINES, VALID_TRANSITIONS, create_gif
 from .io_utils import ResolvedInput, load_cgimages, load_image_cgimage, resolve_inputs
 from .ocr import run_ocr
 from .score import score_image
+from .screens import analyze_screens, parse_named_quad, parse_named_size
 from .tables import extract_tables, table_to_csv, table_to_markdown
 
 app = typer.Typer(
@@ -282,6 +283,34 @@ def cmd_bg(
         Optional[str],
         typer.Option("--bg-color", help="Composite subject onto solid hex color (e.g. '#FFFFFF')."),
     ] = None,
+    preserve_glow: Annotated[
+        bool,
+        typer.Option(
+            "--preserve-glow",
+            help="Combine foreground mask with luminance alpha to keep stars/halos on dark backgrounds.",
+        ),
+    ] = False,
+    glow_low: Annotated[
+        float,
+        typer.Option(
+            "--glow-low",
+            help="Lower RGB luminance bound (0..255) for --preserve-glow (<= becomes alpha 0).",
+        ),
+    ] = 16.0,
+    glow_high: Annotated[
+        float,
+        typer.Option(
+            "--glow-high",
+            help="Upper RGB luminance bound (0..255) for --preserve-glow (>= becomes alpha 255).",
+        ),
+    ] = 58.0,
+    edge_feather: Annotated[
+        int,
+        typer.Option(
+            "--edge-feather",
+            help="Smoothly taper alpha to 0 inside the outer N pixels of every border.",
+        ),
+    ] = 0,
     fmt: Annotated[str, typer.Option("--format", "-f", help="Output format: png or webp.")] = "png",
     recursive: Annotated[bool, typer.Option("--recursive/--no-recursive")] = True,
     json_out: Annotated[bool, typer.Option("--json", help="Emit JSON summary to stdout.")] = False,
@@ -322,6 +351,10 @@ def cmd_bg(
                     crop=crop,
                     mask_only=mask_only,
                     bg_color=bg_color,
+                    preserve_glow=preserve_glow,
+                    glow_low=glow_low,
+                    glow_high=glow_high,
+                    edge_feather=edge_feather,
                 )
                 save_kwargs = {"quality": 92, "method": 6} if fmt_l == "webp" else {}
                 out_img.save(out_path, **save_kwargs)
@@ -608,3 +641,78 @@ def cmd_gif(
         f"({res.width}x{res.height}, {res.frame_count} frames @ {res.fps:g} fps, "
         f"engine={res.engine}, transition={res.transition}, {res.size_bytes} bytes)"
     )
+
+
+@app.command("screens")
+def cmd_screens(
+    image: Annotated[
+        str,
+        typer.Argument(help="Path or http(s):// URL of a device mockup or planar scene image."),
+    ],
+    quad: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--quad",
+            "-q",
+            help="Named quad override: NAME=tl_x,tl_y,tr_x,tr_y,br_x,br_y,bl_x,bl_y (repeatable).",
+        ),
+    ] = None,
+    size: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--size",
+            "-s",
+            help="Optional rectified output size: NAME=WxH (repeatable; auto-inferred if omitted).",
+        ),
+    ] = None,
+    auto_scale: Annotated[
+        float,
+        typer.Option(
+            "--auto-scale",
+            help="Scale factor for auto-inferred rectified dimensions when --size is omitted.",
+        ),
+    ] = 2.0,
+    output_json: Annotated[
+        Optional[Path],
+        typer.Option("--output-json", "-o", help="Write screen calibration JSON to file."),
+    ] = None,
+    rectified_dir: Annotated[
+        Optional[Path],
+        typer.Option("--rectified-dir", help="Directory to save perspective-rectified screen PNGs."),
+    ] = None,
+    debug_overlay: Annotated[
+        Optional[Path],
+        typer.Option("--debug-overlay", help="Save debug overlay PNG with grid and quad handles."),
+    ] = None,
+) -> None:
+    """Detect arbitrary screen/plane quads, rectify via CoreImage, run OCR, and sample UI palette."""
+    try:
+        quads = dict(parse_named_quad(spec) for spec in (quad or []))
+        sizes = dict(parse_named_size(spec) for spec in (size or []))
+    except ValueError as exc:
+        stderr_console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    with _open_inputs([image], recursive=False, include_pdfs=False) as inputs:
+        if not inputs:
+            stderr_console.print("[yellow]No supported image file found.[/yellow]")
+            raise typer.Exit(code=1)
+        item = inputs[0]
+        with objc.autorelease_pool():
+            report = analyze_screens(
+                item.path,
+                quads=quads or None,
+                sizes=sizes or None,
+                rectified_dir=rectified_dir,
+                debug_overlay=debug_overlay,
+                auto_scale=auto_scale,
+            )
+            report["source"]["path"] = item.display
+
+    rendered = json.dumps(report, indent=2)
+    if output_json:
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        output_json.write_text(rendered, encoding="utf-8")
+        stderr_console.print(f"[green]Wrote screen analysis to {output_json}[/green]")
+    else:
+        typer.echo(rendered)
